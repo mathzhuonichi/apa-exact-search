@@ -145,6 +145,47 @@ fn boundary_and_exhaustive_small_sets() {
         }
     }
 }
+
+#[test]
+fn sparse_filter_proofs_and_positive_control() {
+    let limits = Limits {
+        deadline: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+        interrupted: Arc::new(AtomicBool::new(false)),
+    };
+    for n in 3..=128 {
+        let (certificate, stats) = fast_filter::run(n, 50000, 128, &limits);
+        assert!(stats.work <= 50000 && stats.nodes <= 128);
+        if let Some(certificate) = certificate {
+            assert_ne!(
+                n, 113,
+                "the filter must preserve the known positive maximum"
+            );
+            assert_eq!(proof::verify(&certificate, false), Ok(false));
+            if n <= 14 {
+                assert!(!(1u64..1 << n).any(|mask| {
+                    let values = (1..=n)
+                        .filter(|v| mask & (1 << (v - 1)) != 0)
+                        .collect::<Vec<_>>();
+                    validate(n, &values)
+                }));
+            }
+        }
+    }
+    let (certificate, _) = fast_filter::run(230001, 50000, 128, &limits);
+    let certificate = certificate.expect("the prime maximum-row obstruction is a cheap refutation");
+    assert_eq!(proof::verify(&certificate, false), Ok(false));
+    for work in [0, 1, 7] {
+        let (certificate, stats) = fast_filter::run(231841, work, 128, &limits);
+        assert!(certificate.is_none());
+        assert!(stats.work <= work);
+    }
+    assert!(fast_filter::run(230001, 50000, 0, &limits).0.is_none());
+    limits
+        .interrupted
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert!(fast_filter::run(230001, 50000, 128, &limits).0.is_none());
+}
 #[test]
 fn rollback_paused_queue_and_sibling_marks() {
     let mut e = engine(113);
@@ -794,6 +835,28 @@ fn parallel_root_respects_shared_budget_and_interruption() {
     );
     assert_eq!(fingerprint(&s), before);
     assert_eq!(e.metrics.root_parallel_batches, 0);
+}
+
+#[test]
+fn unlimited_parallel_probes_keep_the_positive_control() {
+    let mut e = engine(113);
+    let mut s = State::new(&e.p);
+    e.initialize(&mut s).unwrap();
+    assert_eq!(e.quiesce(&mut s), Propagation::Quiet);
+    e.cfg.probe_events = usize::MAX;
+    e.cfg.probe_case_events = usize::MAX;
+    e.cfg.probe_members = 0;
+    e.probe_remaining = usize::MAX;
+    assert_eq!(
+        parallel_root::strengthen(&mut e, &mut s, 4).unwrap(),
+        Propagation::Quiet
+    );
+    assert!(e.metrics.root_parallel_workers > 1);
+    counts(&e, &s);
+    let Outcome::Yes(values) = e.dfs(&mut s) else {
+        panic!("unlimited parallel probes must preserve the positive control")
+    };
+    assert!(validate(113, &values));
 }
 
 #[test]

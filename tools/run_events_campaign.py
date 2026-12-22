@@ -17,7 +17,7 @@ CANDIDATE_TIMEOUT_SECONDS = 600
 
 OPTIONS = [
     '--threads',
-    '0',
+    '4',
     '--root-strengthen',
     '--probes',
     '--root-seconds',
@@ -45,7 +45,28 @@ def save(path, record):
     os.replace(temporary, path)
 
 
-def run_one(binary, output, maximum, timeout_seconds):
+def campaign_options(previous=None, threads=None):
+    """Preserve a resumed configuration, or explicitly change only its workers."""
+    options = list(OPTIONS if previous is None else previous)
+    index = OPTIONS.index('--threads') + 1
+    if len(options) != len(OPTIONS):
+        raise ValueError('campaign options differ from the supported configuration')
+    expected = list(OPTIONS)
+    expected[index] = options[index]
+    if options != expected:
+        raise ValueError('campaign options differ from the supported configuration')
+    if int(options[index]) < 0:
+        raise ValueError('recorded threads must be non-negative')
+    if threads is not None:
+        if threads < 0:
+            raise ValueError('threads must be non-negative')
+        options[index] = str(threads)
+    return options
+
+
+def run_one(binary, output, maximum, timeout_seconds, options=None, *,
+            checker=None, process_runner=None):
+    run_process = subprocess.run if process_runner is None else process_runner
     folder = output / 'candidates' / str(maximum)
     folder.mkdir(parents=True, exist_ok=True)
     # A successful exit must not make an earlier attempt's result or proof
@@ -64,8 +85,9 @@ def run_one(binary, output, maximum, timeout_seconds):
     with (folder / 'stdout.log').open('w', encoding='utf-8') as stdout, \
             (folder / 'stderr.log').open('w', encoding='utf-8') as stderr:
         try:
-            completed = subprocess.run(
-                [str(binary), 'solve-events', '--maximum', str(maximum), *OPTIONS,
+            completed = run_process(
+                [str(binary), 'solve-events', '--maximum', str(maximum),
+                 *(OPTIONS if options is None else options),
                  '--proof', str(proof), '--output', str(result)],
                 stdout=stdout, stderr=stderr, check=False,
                 timeout=timeout_seconds,
@@ -109,8 +131,8 @@ def run_one(binary, output, maximum, timeout_seconds):
     del certificate
     with (folder / 'verify.log').open('w', encoding='utf-8') as verify, \
             (folder / 'verify-stderr.log').open('w', encoding='utf-8') as verify_error:
-        replay = subprocess.run(
-            [str(binary), 'verify-events', '--proof', str(proof)],
+        replay = run_process(
+            [str(binary if checker is None else checker), 'verify-events', '--proof', str(proof)],
             stdout=verify, stderr=verify_error, check=False,
         )
     if replay.returncode or (folder / 'verify.log').read_text(encoding='utf-8').strip() != 'VERIFIED_NO':
@@ -127,9 +149,13 @@ def main():
     parser.add_argument('--through', type=int, default=1_000_000)
     parser.add_argument('--candidate-timeout-seconds', type=float,
                         default=CANDIDATE_TIMEOUT_SECONDS)
+    parser.add_argument('--threads', type=int,
+                        help='workers; new campaigns default to 4, resumes preserve the recorded value')
     args = parser.parse_args()
     if not math.isfinite(args.candidate_timeout_seconds) or args.candidate_timeout_seconds <= 0:
         parser.error('candidate-timeout-seconds must be finite and positive')
+    if args.threads is not None and args.threads < 0:
+        parser.error('threads must be non-negative')
     binary = args.binary.resolve()
     candidates = [int(line) for line in args.candidates.read_text(encoding='utf-8').splitlines() if line.strip()]
     if candidates != sorted(set(candidates)) or candidates[-1] > 1_000_000:
@@ -144,6 +170,16 @@ def main():
                 state['candidate_timeout_seconds'] != args.candidate_timeout_seconds):
             parser.error('candidate timeout differs from the recorded campaign configuration')
         state['candidate_timeout_seconds'] = args.candidate_timeout_seconds
+        try:
+            options = campaign_options(state['options'], args.threads)
+        except ValueError as error:
+            parser.error(str(error))
+        if options != state['options']:
+            state.setdefault('option_changes', []).append({
+                'after_verified_no': state['last_verified_no'],
+                'previous': state['options'], 'new': options,
+            })
+            state['options'] = options
         if state['state'] == 'PAUSED':
             # Launching this runner is an explicit resume action. Continue from
             # the last independently replayed checkpoint; an interrupted
@@ -160,21 +196,21 @@ def main():
     else:
         if args.start_after not in candidates:
             parser.error('start-after must be a residual maximum')
+        options = campaign_options(threads=args.threads)
         state = {
             'state': 'RUNNING', 'start_after': args.start_after,
             'last_verified_no': args.start_after, 'through': args.through,
-            'verified_no_count': 0, 'attention': None, 'options': OPTIONS,
+            'verified_no_count': 0, 'attention': None, 'options': options,
             'candidate_timeout_seconds': args.candidate_timeout_seconds,
         }
         save(state_path, state)
-    if state['options'] != OPTIONS:
-        parser.error('campaign options differ from the recorded configuration')
+    save(state_path, state)
     for maximum in candidates:
         if maximum <= state['last_verified_no'] or maximum > args.through:
             continue
         started = time.monotonic()
         status, reason = run_one(
-            binary, args.output, maximum, args.candidate_timeout_seconds)
+            binary, args.output, maximum, args.candidate_timeout_seconds, options)
         if status != 'NO':
             state.update(state='ATTENTION', attention={'maximum': maximum, 'status': status, 'reason': reason})
             save(state_path, state)

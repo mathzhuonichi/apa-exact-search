@@ -125,5 +125,25 @@ class CampaignAcceptanceTests(unittest.TestCase):
         self.assertEqual(self.replays, 0)
 
 
+class CampaignOptionsTests(unittest.TestCase):
+    def test_new_default_and_legacy_resume_are_distinct(self):
+        index = campaign.OPTIONS.index('--threads') + 1
+        self.assertEqual(campaign.campaign_options()[index], '4')
+        old = list(campaign.OPTIONS)
+        old[index] = '0'
+        self.assertEqual(campaign.campaign_options(old), old)
+        updated = campaign.campaign_options(old, 4)
+        self.assertEqual(updated[index], '4')
+        self.assertEqual(old[index], '0')
+
+    def test_worker_override_cannot_change_other_premises_or_budgets(self):
+        old = list(campaign.OPTIONS)
+        old[old.index('--probe-members') + 1] = '2000'
+        with self.assertRaises(ValueError):
+            campaign.campaign_options(old, 4)
+        with self.assertRaises(ValueError):
+            campaign.campaign_options(threads=-1)
+
+
 if __name__ == '__main__':
     unittest.main()

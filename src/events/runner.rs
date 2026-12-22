@@ -13,6 +13,12 @@ use std::time::{Duration, Instant};
 pub struct Config {
     #[arg(long)]
     pub maximum: usize,
+    /// Arithmetic work in the certificate-producing sparse filter; zero disables it.
+    #[arg(long, default_value_t = 50000)]
+    pub fast_filter_work: usize,
+    /// Maximum sparse-filter search nodes; exhaustion falls back to the event engine.
+    #[arg(long, default_value_t = 128)]
+    pub fast_filter_nodes: usize,
     /// Assert that every maximum strictly between this base and maximum is excluded.
     #[arg(long)]
     pub complete_prefix_base: Option<usize>,
@@ -74,6 +80,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             maximum: 113,
+            fast_filter_work: 50000,
+            fast_filter_nodes: 128,
             complete_prefix_base: None,
             seconds: 30.0,
             root_seconds: 120.0,
@@ -116,6 +124,7 @@ pub struct Report {
     pub example: Vec<usize>,
     pub winner: Option<usize>,
     pub preprocess_time: f64,
+    pub fast_filter: Option<super::fast_filter::Stats>,
     pub shared_root_time: f64,
     pub lane_search_time: f64,
     pub verification_time: f64,
@@ -218,6 +227,9 @@ pub(super) fn accept(report: &mut Report, outcome: Outcome, cert: Option<Certifi
 }
 
 pub fn run(cfg: Config, interrupted: Arc<AtomicBool>) -> Result<Report, String> {
+    if !(1..=1_000_000).contains(&cfg.maximum) {
+        return Err("maximum must be in [1, 1000000]".into());
+    }
     if let Some(base) = cfg.complete_prefix_base {
         let threshold = base
             .checked_mul(base.saturating_sub(1))
@@ -242,22 +254,12 @@ pub fn run(cfg: Config, interrupted: Arc<AtomicBool>) -> Result<Report, String> 
     };
     let root_deadline = deadline(started, cfg.root_seconds)?;
     deadline(started, cfg.seconds)?;
-    let p = Arc::new(Problem::new(cfg.maximum)?);
-    let preprocess_time = started.elapsed().as_secs_f64();
-    let root_started = Instant::now();
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut root = State::new(&p);
-    let mut prep = engine(
-        Arc::clone(&p),
-        cfg.clone(),
-        0,
-        Limits {
-            deadline: root_deadline,
-            cancel: Arc::clone(&cancel),
-            interrupted: Arc::clone(&interrupted),
-        },
-        cfg.probe_events,
-    );
+    let limits = Limits {
+        deadline: root_deadline,
+        cancel: Arc::clone(&cancel),
+        interrupted: Arc::clone(&interrupted),
+    };
     let mut report = Report {
         engine: "events-v2",
         config: cfg.clone(),
@@ -267,7 +269,8 @@ pub fn run(cfg: Config, interrupted: Arc<AtomicBool>) -> Result<Report, String> 
         reason: None,
         example: vec![],
         winner: None,
-        preprocess_time,
+        preprocess_time: 0.0,
+        fast_filter: None,
         shared_root_time: 0.0,
         lane_search_time: 0.0,
         verification_time: 0.0,
@@ -278,6 +281,35 @@ pub fn run(cfg: Config, interrupted: Arc<AtomicBool>) -> Result<Report, String> 
         compressed_proof_events: 0,
         certificate: None,
     };
+    // Small controls use the dense engine directly. The sparse front end only
+    // supplies complete, independently replayed NO certificates; all other
+    // outcomes fall back without carrying any unproved state across.
+    if cfg.maximum >= 512 && cfg.fast_filter_work > 0 {
+        let (certificate, stats) = super::fast_filter::run(
+            cfg.maximum,
+            cfg.fast_filter_work,
+            cfg.fast_filter_nodes,
+            &limits,
+        );
+        report.fast_filter = Some(stats);
+        if let Some(certificate) = certificate {
+            report.preprocess_time = started.elapsed().as_secs_f64();
+            report.proof_events = certificate.nodes.len();
+            let outcome = Outcome::No(certificate.root);
+            accept(&mut report, outcome, Some(certificate));
+            return Ok(report);
+        }
+    }
+    if limits.stopped() {
+        report.preprocess_time = started.elapsed().as_secs_f64();
+        accept(&mut report, Outcome::Unknown, None);
+        return Ok(report);
+    }
+    let p = Arc::new(Problem::new(cfg.maximum)?);
+    report.preprocess_time = started.elapsed().as_secs_f64();
+    let root_started = Instant::now();
+    let mut root = State::new(&p);
+    let mut prep = engine(Arc::clone(&p), cfg.clone(), 0, limits, cfg.probe_events);
     let ready = if cfg.maximum == 1 {
         Err(Outcome::No(root.node(Fact::False, Rule::Boundary, vec![])))
     } else if cfg.maximum == 2 {

@@ -23,6 +23,16 @@ struct Result {
     metrics: Metrics,
 }
 
+fn reserve(available: &mut usize, per_case: usize, cases: usize, unlimited: bool) -> usize {
+    let allowance = per_case.saturating_mul(cases).min(*available);
+    // An unlimited total is not a finite reservation that the first job can
+    // monopolize. Finite totals still reserve disjoint allowances exactly.
+    if !unlimited {
+        *available -= allowance;
+    }
+    allowance
+}
+
 fn probe(worker: &mut Engine, state: &mut State, snapshot: &State, job: Job) -> Result {
     let cp = state.checkpoint();
     let conflict = match job {
@@ -234,12 +244,12 @@ fn strengthen_inner(
                 {
                     continue;
                 }
-                let allowance = e
-                    .cfg
-                    .probe_case_events
-                    .saturating_mul(s.live_count[sum])
-                    .min(available);
-                available -= allowance;
+                let allowance = reserve(
+                    &mut available,
+                    e.cfg.probe_case_events,
+                    s.live_count[sum],
+                    e.cfg.probe_events == usize::MAX,
+                );
                 jobs.push((Job::Factor(sum), allowance));
             }
             if jobs.is_empty() {
@@ -271,8 +281,12 @@ fn strengthen_inner(
                 if s.member[v].is_some() || s.banned[v].is_some() {
                     continue;
                 }
-                let allowance = e.cfg.probe_case_events.min(available);
-                available -= allowance;
+                let allowance = reserve(
+                    &mut available,
+                    e.cfg.probe_case_events,
+                    1,
+                    e.cfg.probe_events == usize::MAX,
+                );
                 jobs.push((Job::Absence(v), allowance));
             }
             if jobs.is_empty() {
@@ -296,5 +310,23 @@ fn strengthen_inner(
         if s.revision == revision {
             return Ok(Propagation::Quiet);
         }
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::reserve;
+
+    #[test]
+    fn unlimited_total_does_not_serialize_jobs_and_finite_reservations_do_not_overlap() {
+        let mut unlimited = usize::MAX;
+        for _ in 0..48 {
+            assert_eq!(reserve(&mut unlimited, usize::MAX, 8, true), usize::MAX);
+        }
+        assert_eq!(unlimited, usize::MAX);
+        let mut finite = 37;
+        assert_eq!(reserve(&mut finite, 5, 4, false), 20);
+        assert_eq!(reserve(&mut finite, usize::MAX, 8, false), 17);
+        assert_eq!(reserve(&mut finite, 5, 1, false), 0);
     }
 }
